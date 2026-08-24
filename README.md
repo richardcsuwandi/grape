@@ -48,7 +48,7 @@ Prompt-optimization experiments use [BoLT](https://github.com/chewwt/bolt) (Chew
   title   = {GRAPE: Gradient Refinement and Progress-Aware Exploitation for
              Query-Efficient High-Dimensional Bayesian Optimization},
   author  = {Suwandi, Richard Cornelius and Yin, Feng},
-  journal = {arXiv preprint},
+  journal = {Preprint},
   year    = {2026}
 }
 ```
