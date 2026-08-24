@@ -1,0 +1,11 @@
+# Prefer: bash setup.sh
+# Manual: install torch/torchvision first, then this file
+gpytorch
+botorch>=0.16.1
+numpy
+tqdm
+huggingface_hub>=0.36.0
+safetensors>=0.7.0
+datasets
+pandas
+bolt-bench
