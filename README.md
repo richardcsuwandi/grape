@@ -2,6 +2,10 @@
 
 Code for **GRAPE: Gradient Refinement and Progress-Aware Exploitation for Query-Efficient High-Dimensional Bayesian Optimization**.
 
+<p align="center">
+  <img src="assets/grape.png" width="640" alt="GRAPE: Gradient Refinement and Progress-Aware Exploitation for Query-Efficient High-Dimensional Bayesian Optimization">
+</p>
+
 GRAPE is a two-stage local Bayesian optimization method. Stage 1 sharpens the local gradient posterior with a few closed-form queries. Stage 2 then moves along the direction that maximizes the expected decrease conditional on descent, instead of just the probability of descent.
 
 ## Install
