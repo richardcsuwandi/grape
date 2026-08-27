@@ -17,6 +17,8 @@ from tqdm.auto import tqdm
 import time
 import math
 
+from matern_grad import matern52_grad_and_prior_var
+
 import warnings
 warnings.filterwarnings("ignore")
 
@@ -199,22 +201,10 @@ class GRAPE:
         lengthscale = self.model.covar_module.base_kernel.lengthscale.detach().to(dtype=torch.float64)
         outputscale = self.model.covar_module.outputscale.detach().to(dtype=torch.float64)
         
-        # compute K_xX_dx analytically
+        # compute K_xX_dx analytically (Matern-5/2 gradient, matching the fitted kernel)
         X = self.train_x.to(dtype=torch.float64)
         x = x.to(dtype=torch.float64)
-        n = x.shape[0]
-        K_xX = self.model.covar_module(x, X).evaluate()
-        
-        # reshape for proper matrix multiplication
-        diff = (x.view(n, 1, self.dim) - X.view(1, -1, self.dim))
-        scaled_diff = diff * K_xX.view(n, -1, 1)
-        
-        # compute gradient of kernel
-        eye_matrix = torch.eye(self.dim, device=self.device, dtype=torch.float64)  # Ensure eye matrix is on correct device
-        K_xX_dx = -eye_matrix / lengthscale**2 @ scaled_diff.squeeze(0).t()
-        
-        # compute K_xx_dx2 (second derivative) analytically
-        K_xx_dx2 = eye_matrix / lengthscale**2 * outputscale
+        K_xX_dx, K_xx_dx2 = matern52_grad_and_prior_var(x, X, lengthscale, outputscale)
         
         # get inverse of K_XX + noise using Cholesky decomposition
         noise = self.model.likelihood.noise.detach().to(dtype=torch.float64)
@@ -319,41 +309,48 @@ class GRAPE:
         return best_v, best_progress
     
     def _compute_egvr(self, z, x):
-        """compute expected gradient variance reduction at z for gradient at x."""
-        # Get gradient posterior at x
-        grad_mean, grad_cov = self._compute_gradient_posterior(x)
-        prior_var = torch.trace(grad_cov)
-        
-        # Ensure proper dtype and dimensions
+        """compute the closed-form gradient-refinement acquisition alpha_ref(z)
+        (Eq. 18): the expected one-step reduction in total gradient variance
+        at x from querying z,
+
+            alpha_ref(z) = ||grad_x k_D(x, z)||^2 / (k_D(z, z) + sigma^2),
+
+        where k_D is the GP posterior kernel given the current dataset D, and
+        grad_x k_D(x, z) is the posterior cross-covariance gradient between
+        the gradient at x and the observation at z.
+        """
+        x = x.unsqueeze(0) if x.dim() == 1 else x
         z = z.unsqueeze(0) if z.dim() == 1 else z
+        x = x.to(dtype=torch.float64)
         z = z.to(dtype=torch.float64)
         X = self.train_x.to(dtype=torch.float64)
-        
+
         # Get kernel parameters
         lengthscale = self.model.covar_module.base_kernel.lengthscale.detach().to(dtype=torch.float64)
-        
-        # Compute K_zX_dx analytically (gradient of kernel between z and training points)
-        K_zX = self.model.covar_module(z, X).evaluate()
-        
-        # Reshape for proper matrix multiplication
-        diff = (z.view(1, 1, self.dim) - X.view(1, -1, self.dim))  # shape: (1, N, D)
-        scaled_diff = diff * K_zX.view(1, -1, 1)  # shape: (1, N, D)
-        
-        # Compute gradient of kernel
-        K_zX_dx = -torch.eye(self.dim, device=self.device, dtype=torch.float64) / lengthscale**2 @ scaled_diff.squeeze(0).t()  # shape: (D, N)
-        
-        # Compute K_XX_inv
+        outputscale = self.model.covar_module.outputscale.detach().to(dtype=torch.float64)
         noise = self.model.likelihood.noise.detach().to(dtype=torch.float64)
+
+        # K_XX_inv from the current dataset D
         K_XX = self.model.covar_module(X, X).evaluate()
-        K_XX_noise = K_XX + torch.eye(len(X), device=self.device, dtype=torch.float64) * noise  # Ensure eye matrix is on correct device
-        K_XX_inv = torch.linalg.inv(K_XX_noise)  # shape: (N, N)
-        
-        # Compute variance reduction (ensuring matrix shapes are correct)
-        # K_zX_dx: (D, N), K_XX_inv: (N, N), K_zX_dx.t(): (N, D)
-        variance_reduction = K_zX_dx @ K_XX_inv @ K_zX_dx.t()  # shape: (D, D)
-        post_var = prior_var - torch.trace(variance_reduction)
-        
-        return prior_var - post_var
+        K_XX_noise = K_XX + torch.eye(len(X), device=self.device, dtype=torch.float64) * noise
+        K_XX_chol = torch.linalg.cholesky(K_XX_noise)
+        K_XX_inv = torch.cholesky_inverse(K_XX_chol)
+
+        K_Xz = self.model.covar_module(X, z).evaluate()  # shape: (N, 1)
+        K_zX = K_Xz.t()  # shape: (1, N)
+
+        # grad_x k(x, z) and grad_x k(x, X), the *raw* kernel gradients
+        grad_xz, _ = matern52_grad_and_prior_var(x, z, lengthscale, outputscale)  # (D, 1)
+        grad_xX, _ = matern52_grad_and_prior_var(x, X, lengthscale, outputscale)  # (D, N)
+
+        # posterior cross-covariance gradient grad_x k_D(x, z)
+        cross_grad = grad_xz - grad_xX @ K_XX_inv @ K_Xz  # (D, 1)
+
+        # posterior variance at z, k_D(z, z)
+        k_D_zz = outputscale - K_zX @ K_XX_inv @ K_Xz  # (1, 1)
+
+        alpha_ref = (cross_grad.t() @ cross_grad) / (k_D_zz + noise)
+        return alpha_ref.squeeze()
     
     def _optimize_egvr(self, x):
         """find the optimal point for exploration by maximizing egvr."""

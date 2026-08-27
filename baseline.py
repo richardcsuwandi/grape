@@ -27,6 +27,8 @@ from tqdm.auto import tqdm
 from dataclasses import dataclass, field
 from typing import List
 
+from matern_grad import matern52_grad_and_prior_var
+
 warnings.filterwarnings("ignore")
 
 
@@ -242,20 +244,9 @@ class MPD:
             residuals = self._cache['residuals']
             eye_dim = self._cache['eye_dim']
             
-            # compute kernel between x and X
-            n = x.shape[0]
-            K_xX = self.model.covar_module(x, X).evaluate()
-            
-            # reshape for proper matrix multiplication
-            diff = (x.view(n, 1, self.dim) - X.view(1, -1, self.dim))
-            scaled_diff = diff * K_xX.view(n, -1, 1)
-            
-            # compute gradient of kernel
-            K_xX_dx = -eye_dim / lengthscale**2 @ scaled_diff.squeeze(0).t()
-            
-            # compute second derivative analytically
-            K_xx_dx2 = eye_dim / lengthscale**2 * outputscale
-            
+            # compute Matern-5/2 gradient of kernel between x and X, matching the fitted kernel
+            K_xX_dx, K_xx_dx2 = matern52_grad_and_prior_var(x, X, lengthscale, outputscale)
+
             # compute mean gradient
             mean_d = K_xX_dx @ K_XX_inv @ residuals
             mean_d = mean_d.view(-1)
@@ -339,26 +330,18 @@ class MPD:
                 start_idx = i * batch_size
                 end_idx = min((i + 1) * batch_size, self.n_samples)
                 batch_samples = samples[start_idx:end_idx]
-                
-                # compute K_xX for all samples in batch
-                K_xX_batch = self.model.covar_module(batch_samples, X).evaluate()
-                
+
                 # compute variance for each sample
-                for j, (sample, K_xX) in enumerate(zip(batch_samples, K_xX_batch)):
-                    # compute gradient kernels
-                    diff = (sample.view(1, 1, self.dim) - X.view(1, -1, self.dim))
-                    scaled_diff = diff * K_xX.view(1, -1, 1)
-                    
-                    # gradient of kernel
-                    K_xX_dx = -eye_dim / lengthscale**2 @ scaled_diff.squeeze(0).t()
-                    
-                    # second derivative
-                    K_xx_dx2 = eye_dim / lengthscale**2 * outputscale
-                    
+                for sample in batch_samples:
+                    x_sample = sample.unsqueeze(0)
+
+                    # Matern-5/2 gradient of kernel, matching the fitted kernel
+                    K_xX_dx, K_xx_dx2 = matern52_grad_and_prior_var(x_sample, X, lengthscale, outputscale)
+
                     # gradient covariance
                     variance_d = K_xx_dx2 - K_xX_dx @ K_XX_inv @ K_xX_dx.t()
                     variance_d = variance_d.clamp_min(1e-9)
-                    
+
                     # compute log determinant
                     candidate_value = torch.logdet(variance_d + 1e-6 * eye_dim)
                     all_values.append(candidate_value)
@@ -683,24 +666,10 @@ class GIBO:
             lengthscale = self.model.covar_module.base_kernel.lengthscale.detach().to(device=self.device, dtype=torch.float64)
             outputscale = self.model.covar_module.outputscale.detach().to(device=self.device, dtype=torch.float64)
             
-            # compute k_xx_dx analytically
+            # compute Matern-5/2 gradient of kernel between x and X, matching the fitted kernel
             X = self.train_x.detach().to(device=self.device, dtype=torch.float64)
-            n = x.shape[0]
-            
-            # compute kernel matrix without requiring gradients
-            K_xX = self.model.covar_module(x, X).evaluate()
-            
-            # reshape for proper matrix multiplication
-            diff = (x.view(n, 1, self.dim) - X.view(1, -1, self.dim))
-            scaled_diff = diff * K_xX.view(n, -1, 1)
-            
-            # compute gradient of kernel
-            eye_matrix = torch.eye(self.dim, device=self.device, dtype=torch.float64)
-            K_xX_dx = -eye_matrix / lengthscale**2 @ scaled_diff.squeeze(0).t()
-            
-            # compute k_xx_dx2 (second derivative) analytically
-            K_xx_dx2 = eye_matrix / lengthscale**2 * outputscale
-            
+            K_xX_dx, K_xx_dx2 = matern52_grad_and_prior_var(x, X, lengthscale, outputscale)
+
             # get inverse of k_xx + noise using cholesky decomposition
             noise = self.model.likelihood.noise.detach().to(device=self.device, dtype=torch.float64)
             K_XX = self.model.covar_module(X, X).evaluate()
@@ -724,13 +693,25 @@ class GIBO:
         return mean_d, variance_d
     
     def _sample_acquisition_points(self, x_current):
-        """sample points to evaluate based on gradient information acquisition function."""
+        """sample points to evaluate based on the GI acquisition (Muller et al.,
+        2021, https://github.com/sarmueller/gibo): the closed-form one-step
+        reduction in Tr(Sigma_D(x)) at the current iterate x from
+        hypothetically adding a candidate z,
+
+            alpha_GI(z) = ||grad_x k_D(x, z)||^2 / (k_D(z, z) + sigma^2),
+
+        evaluated at x_current for every candidate z (not the gradient
+        covariance at z itself). This is the closed-form (Woodbury rank-one)
+        version of the original GradientInformation.forward, which computes
+        the same quantity via a one-step Cholesky update of the augmented
+        K_XX_inv; both select the same argmax candidate since they differ
+        only by a z-independent additive constant."""
         # find local bounds around current point
         local_bounds = torch.stack([
             torch.max(self.bounds[0], x_current - self.delta),
             torch.min(self.bounds[1], x_current + self.delta)
         ]).to(device=self.device)
-        
+
         # create candidates using quasi-random sampling
         if self.random_state is not None:
             iter_seed = hash(str(self.train_x.shape[0])) % 10000 + self.random_state
@@ -738,20 +719,40 @@ class GIBO:
             samples = torch.rand(self.n_samples, self.dim, device=self.device, generator=generator)
         else:
             samples = torch.rand(self.n_samples, self.dim, device=self.device)
-            
+
         samples = samples * (local_bounds[1] - local_bounds[0]) + local_bounds[0]
-        
-        # select candidates with maximum determinant of gradient covariance
+
         candidate_values = []
-        
+
         with torch.no_grad():
+            x = x_current.detach().to(device=self.device, dtype=torch.float64).unsqueeze(0)
+            X = self.train_x.detach().to(device=self.device, dtype=torch.float64)
+
+            lengthscale = self.model.covar_module.base_kernel.lengthscale.detach().to(device=self.device, dtype=torch.float64)
+            outputscale = self.model.covar_module.outputscale.detach().to(device=self.device, dtype=torch.float64)
+            noise = self.model.likelihood.noise.detach().to(device=self.device, dtype=torch.float64)
+
+            K_XX = self.model.covar_module(X, X).evaluate()
+            K_XX_noise = K_XX + torch.eye(len(X), device=self.device, dtype=torch.float64) * noise
+            K_XX_chol = torch.linalg.cholesky(K_XX_noise)
+            K_XX_inv = torch.cholesky_inverse(K_XX_chol)
+
+            # grad_x k(x, X), the raw kernel gradient at the current iterate
+            grad_xX, _ = matern52_grad_and_prior_var(x, X, lengthscale, outputscale)
+
             for sample in samples:
-                x = sample.detach()
-                mean_d, var_d = self._compute_gradient_posterior(x)
-                # maximize the determinant of the gradient covariance (variance reduction)
-                candidate_value = torch.logdet(var_d + 1e-6 * torch.eye(self.dim, device=self.device))
-                candidate_values.append(candidate_value)
-            
+                z = sample.detach().to(device=self.device, dtype=torch.float64).unsqueeze(0)
+
+                K_Xz = self.model.covar_module(X, z).evaluate()  # (N, 1)
+                K_zX = K_Xz.t()  # (1, N)
+
+                grad_xz, _ = matern52_grad_and_prior_var(x, z, lengthscale, outputscale)  # (D, 1)
+                cross_grad = grad_xz - grad_xX @ K_XX_inv @ K_Xz  # (D, 1)
+                k_D_zz = outputscale - K_zX @ K_XX_inv @ K_Xz  # (1, 1)
+
+                candidate_value = (cross_grad.t() @ cross_grad) / (k_D_zz + noise)
+                candidate_values.append(candidate_value.squeeze())
+
         # select best candidate
         best_indices = torch.argsort(torch.tensor(candidate_values, device=self.device), descending=True)[:self.max_samples_per_iter]
         best_candidates = samples[best_indices]
